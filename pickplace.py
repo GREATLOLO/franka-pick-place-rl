@@ -948,18 +948,23 @@ def stage_score(*, qpos, tcp, goal_xy, left, right, grip, rest_z, hover_z,
 def gripper_penalty(action, *, qpos, tcp, left, right, grip, place_pending, place_rewarded):
     """夹爪动作明显不对时直接扣分。只会扣分，不能用来刷分，也不会替 Policy 做决定。
 
-    夹爪完全闭合时继续输出“闭合”没有任何后果，单靠进度分学不会张开，需要直接的信号：
+    夹爪已到极限时继续输出同方向动作没有任何后果，单靠进度分学不会反向动作，需要直接的信号：
     1. 还没对准方块（相差 3 cm 以上）就闭合，或闭合着不张开。
     2. 方块已在目标处落地，却不张开。
+    3. 夹爪已对准方块（相差 1 cm 以内），却张着不闭合。缺少这一项时，从零训练学不会抓取。
     """
     move = np.clip(action[:, 3], -1.0, 1.0)
     not_open = np.where(grip < 250, 1.0, 0.0)
-    held = left & right & (np.abs(qpos[:, 7:9].sum(axis=1) - 0.04) < 0.005)
-    away = np.linalg.norm(tcp - qpos[:, 9:12], axis=1) > 0.03
+    width = qpos[:, 7:9].sum(axis=1)
+    held = left & right & (np.abs(width - 0.04) < 0.005)
+    distance = np.linalg.norm(tcp - qpos[:, 9:12], axis=1)
+    away = distance > 0.03
     early = away & ~held & ~place_pending & ~place_rewarded
     waiting = place_pending & ~place_rewarded & (grip < 250)
+    hesitating = (distance < 0.01) & (width > 0.045) & ~held & ~place_pending & ~place_rewarded
     return (np.where(early, -0.2 * np.maximum(0.0, not_open - move), 0.0)
-            + np.where(waiting, -0.5 * (1.0 - move), 0.0))
+            + np.where(waiting, -0.5 * (1.0 - move), 0.0)
+            + np.where(hesitating, -0.2 * (1.0 + move), 0.0))
 
 
 def policy_observation(*, qpos, qvel, tcp, command_tcp, goal_xy, touch, grip, rest_z,
@@ -1216,7 +1221,8 @@ def run_batch(model, data, episodes, *, start_seed=0, csv_path=None, backend="cp
 
 # ===== 第 22.3 步：PPO 训练 =====
 def train_ppo(timesteps, *, backend="cpu", n_envs=None, out="models", resume=None,
-              max_decisions=550, learning_rate=3e-4, std=None, gamma=0.95, device=None):
+              max_decisions=550, learning_rate=3e-4, std=None, gamma=0.95, device=None,
+              n_steps=None, seed=0, lr_decay=False):
     """PPO 训练，使用 warp_env.py 中的并行环境。
 
     backend="warp"：物理由 MuJoCo-Warp 在 GPU 上计算，默认 512 个环境。
@@ -1258,9 +1264,15 @@ def train_ppo(timesteps, *, backend="cpu", n_envs=None, out="models", resume=Non
             model.save(folder / "ppo_pickplace")
             venv.save(str(folder / "vec_normalize.pkl"))
 
-    venv = WarpPickPlaceVecEnv(n_envs, max_decisions=max_decisions, staged_starts=0.6,
+    if lr_decay:
+        # 学习率线性降到 0，避免训练后期成功率来回波动
+        initial_lr = learning_rate
+        learning_rate = lambda remaining: initial_lr * remaining
+
+    venv = WarpPickPlaceVecEnv(n_envs, seed=seed, max_decisions=max_decisions, staged_starts=0.6,
                                backend=backend, device=device)
-    rollout = max(8192, 16 * n_envs)
+    # 每次更新前收集的数据量 = 每个环境的决策数 n_steps × 环境数
+    rollout = n_steps * n_envs if n_steps else max(8192, 16 * n_envs)
     batch_size = rollout // 16
     if resume:
         # 从已有模型继续训练
@@ -1275,7 +1287,7 @@ def train_ppo(timesteps, *, backend="cpu", n_envs=None, out="models", resume=Non
         # 自动归一化 Observation 和 Reward
         venv = VecNormalize(venv, gamma=gamma)
         model = PPO("MlpPolicy", venv, n_steps=rollout // n_envs, batch_size=batch_size,
-                    learning_rate=learning_rate, gamma=gamma, target_kl=0.03, seed=0,
+                    learning_rate=learning_rate, gamma=gamma, target_kl=0.03, seed=seed,
                     policy_kwargs={"net_arch": [128, 128], "log_std_init": -0.5}, device="cpu", verbose=1)
     if std is not None:
         # 重新设定探索幅度，用于继续训练时跳出局部最优
@@ -1551,6 +1563,11 @@ def main():
                         help="Where --train saves models (default: models).")
     parser.add_argument("--lr", type=float, default=3e-4, help="PPO learning rate.")
     parser.add_argument("--envs", type=int, help="Parallel environments (default: 512 warp, 64 cpu).")
+    parser.add_argument("--n-steps", type=int,
+                        help="Decisions per environment between PPO updates.")
+    parser.add_argument("--train-seed", type=int, default=0, help="Random seed for training.")
+    parser.add_argument("--lr-decay", action="store_true",
+                        help="Decrease the learning rate linearly to zero.")
     parser.add_argument("--std", type=float, help="Reset exploration noise when training.")
     tests.add_argument("--eval", type=Path, metavar="DIR",
                        help="Evaluate a trained policy (--episodes, default 100).")
@@ -1575,7 +1592,8 @@ def main():
     if args.train:
         return train_ppo(args.train, backend=args.backend, resume=args.resume,
                          std=args.std, learning_rate=args.lr, n_envs=args.envs,
-                         out=args.out)
+                         out=args.out, n_steps=args.n_steps, seed=args.train_seed,
+                         lr_decay=args.lr_decay)
     if args.eval:
         return evaluate_policy(args.eval, args.episodes or 100, start_seed=args.seed or 0,
                                backend=args.backend)
