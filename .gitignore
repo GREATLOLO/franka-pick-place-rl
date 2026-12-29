@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+*.bak
+models/
+.vscode/
+.idea/
+.env
